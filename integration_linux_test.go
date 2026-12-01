@@ -1,5 +1,4 @@
 //go:build linux
-// +build linux
 
 package vsock_test
 
@@ -82,6 +81,7 @@ func TestIntegrationListenerUnblockAcceptTimeout(t *testing.T) {
 
 func TestIntegrationConnShutdown(t *testing.T) {
 	vsutil.SkipHostIntegration(t)
+	skipNoLocal(t)
 
 	// This functionality is proposed for inclusion in x/net/nettest, and should
 	// be removed from here if the proposal is accepted. See:
@@ -163,6 +163,7 @@ func TestIntegrationConnShutdown(t *testing.T) {
 
 func TestIntegrationConnSyscallConn(t *testing.T) {
 	vsutil.SkipHostIntegration(t)
+	skipNoLocal(t)
 
 	mp := makeVSockPipe()
 
@@ -209,8 +210,8 @@ func TestIntegrationConnDialNoListener(t *testing.T) {
 	// underlying socket library, but we test it anyway to lock things in.
 	//
 	// See: https://github.com/mdlayher/vsock/issues/47.
-	const max = math.MaxUint32
-	for _, port := range []uint32{max - 2, max - 1, max} {
+	const maxUint32 = math.MaxUint32
+	for _, port := range []uint32{maxUint32 - 2, maxUint32 - 1, maxUint32} {
 		_, err := vsock.Dial(vsock.Local, port, nil)
 		if err == nil {
 			t.Fatal("dial succeeded, but should not have")
@@ -359,6 +360,7 @@ func isBrokenPipe(err error) bool {
 
 func TestIntegrationNettestTestConn(t *testing.T) {
 	vsutil.SkipHostIntegration(t)
+	skipNoLocal(t)
 
 	nettest.TestConn(t, makeVSockPipe())
 }
@@ -466,6 +468,20 @@ func skipOldKernel(t *testing.T) {
 		string(bytes.TrimRight(utsname.Release[:], "\x00")))
 }
 
+// skipNoLocal skips the test if binding to Local isn't supported.
+func skipNoLocal(t *testing.T) {
+	t.Helper()
+
+	l, err := vsock.ListenContextID(vsock.Local, 0, nil)
+	if errors.Is(err, unix.EADDRNOTAVAIL) {
+		skipOldKernel(t)
+	}
+
+	if err == nil {
+		_ = l.Close()
+	}
+}
+
 func makeVSockPipe() nettest.MakePipe {
 	return makeLocalPipe(
 		func() (net.Listener, error) { return vsock.ListenContextID(vsock.Local, 0, nil) },
@@ -545,6 +561,6 @@ func makeLocalPipe(
 	}
 }
 
-func panicf(format string, a ...interface{}) {
+func panicf(format string, a ...any) {
 	panic(fmt.Sprintf(format, a...))
 }

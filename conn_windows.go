@@ -2,129 +2,145 @@ package vsock
 
 import (
 	"context"
-	"fmt"
 	"io"
-	"net"
 	"os"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
+// dial is the entry point for Dial on Windows.
 func dial(ctx context.Context, contextID, port uint32, _ *Config) (*Conn, error) {
-	fd, err := socket(_AF_VSOCK, syscall.SOCK_STREAM, 0)
+	err := ctx.Err()
 	if err != nil {
-		return nil, fmt.Errorf("socket %w", err)
+		return nil, err
 	}
+
+	fd, err := socket(afVsock, windows.SOCK_STREAM, 0)
+	if err != nil {
+		return nil, os.NewSyscallError("socket", err)
+	}
+
 	addr := &sockaddrVM{
-		family: _AF_VSOCK,
+		family: afVsock,
 		cid:    contextID,
 		port:   port,
 	}
-	err = connect(fd, addr)
-	if err != nil {
-		syscall.Shutdown(fd, syscall.SHUT_RDWR)
-		syscall.Closesocket(fd)
-		return nil, fmt.Errorf("connect %w", err)
+
+	// A blocking connect can only be interrupted by closing the socket.
+	done := make(chan struct{})
+	go func() {
+		err = connect(fd, addr)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		_ = windows.Closesocket(fd)
+		<-done
+
+		return nil, ctx.Err()
 	}
+
+	if err != nil {
+		_ = windows.Closesocket(fd)
+		return nil, os.NewSyscallError("connect", err)
+	}
+
 	localAddr, err := getsockname(fd)
 	if err != nil {
-		syscall.Shutdown(fd, syscall.SHUT_RDWR)
-		syscall.Closesocket(fd)
-		return nil, fmt.Errorf("getsockname %w", err)
+		_ = windows.Closesocket(fd)
+		return nil, os.NewSyscallError("getsockname", err)
 	}
-	ioselect(fd, fd, time.Millisecond)
-	setnonblock(fd, true)
-	c := &conn{
-		fd:  fd,
-		ctx: ctx,
+
+	nfd, err := newFD(fd)
+	if err != nil {
+		return nil, err
 	}
+
 	return &Conn{
-		c:      c,
+		c:      &conn{fd: nfd},
 		local:  localAddr,
 		remote: &Addr{ContextID: contextID, Port: port},
 	}, nil
 }
 
+// A conn is the net.Conn implementation for connection-oriented VM sockets.
 type conn struct {
-	id            int
-	listener      *listener
-	r             sync.Mutex
-	w             sync.Mutex
-	ctx           context.Context
-	fd            syscall.Handle
-	closed        atomic.Bool
-	flags         atomic.Uint32
-	readDeadline  time.Time
-	writeDeadline time.Time
-}
+	fd *netFD
 
-func (c *conn) deadlineExceeded(write bool) bool {
-	var d time.Time
-	if write {
-		d = c.writeDeadline
-	} else {
-		d = c.readDeadline
-	}
-
-	return !d.IsZero() && time.Now().After(d)
+	// Serialize reads and writes.
+	r sync.Mutex
+	w sync.Mutex
 }
 
 func (c *conn) Close() error {
-	if c.closed.CompareAndSwap(false, true) {
-		syscall.Shutdown(c.fd, syscall.SHUT_RDWR)
-		syscall.Closesocket(c.fd)
-		c.listener.deleteConn(c.id)
-		return nil
-	}
-	return nil
+	return c.fd.close()
 }
 
 func (c *conn) CloseRead() error {
-	syscall.Shutdown(c.fd, syscall.SHUT_RD)
-	return nil
+	return c.shutdown(windows.SHUT_RD)
 }
 
 func (c *conn) CloseWrite() error {
-	syscall.Shutdown(c.fd, syscall.SHUT_WR)
-	return nil
+	return c.shutdown(windows.SHUT_WR)
+}
+
+func (c *conn) shutdown(how int) error {
+	err := c.fd.lock()
+	if err != nil {
+		return err
+	}
+	defer c.fd.unlock()
+
+	return windows.Shutdown(c.fd.fd, how)
 }
 
 func (c *conn) Read(b []byte) (int, error) {
 	c.r.Lock()
 	defer c.r.Unlock()
 
-	write := false
+	err := c.fd.lock()
+	if err != nil {
+		return 0, err
+	}
+	defer c.fd.unlock()
+
 	for {
-		select {
-		case <-c.ctx.Done():
-			c.Close()
-			return 0, context.DeadlineExceeded
-		default:
+		err := c.fd.check(modeRead)
+		if err != nil {
+			return 0, err
 		}
-		if c.closed.Load() {
-			return 0, net.ErrClosed
+
+		if len(b) == 0 {
+			return 0, nil
 		}
-		if c.deadlineExceeded(write) {
-			return 0, os.ErrDeadlineExceeded
+
+		n, err := recv(c.fd.fd, b)
+		if err == nil {
+			if n == 0 {
+				return 0, io.EOF
+			}
+
+			return n, nil
 		}
-		n, err := recv(c.fd, b)
-		if n == 0 && err == nil {
+
+		// Reading after CloseRead behaves as on other platforms.
+		if err == windows.WSAESHUTDOWN {
 			return 0, io.EOF
 		}
-		if isclosed(err) {
-			return 0, net.ErrClosed
+
+		if err != syscall.EAGAIN {
+			return 0, err
 		}
-		if err == syscall.EAGAIN {
-			err := waitSelectOrTimeout(c.fd, 0, func() bool { return c.deadlineExceeded(write) })
-			if err != nil {
-				return 0, err
-			}
-			continue
+
+		err = c.fd.wait(modeRead)
+		if err != nil {
+			return 0, err
 		}
-		return n, err
 	}
 }
 
@@ -132,91 +148,55 @@ func (c *conn) Write(b []byte) (int, error) {
 	c.w.Lock()
 	defer c.w.Unlock()
 
-	write := true
+	err := c.fd.lock()
+	if err != nil {
+		return 0, err
+	}
+	defer c.fd.unlock()
+
 	offset := 0
 	for {
-		select {
-		case <-c.ctx.Done():
-			c.Close()
-			return 0, context.DeadlineExceeded
-		default:
+		err := c.fd.check(modeWrite)
+		if err != nil {
+			return offset, err
 		}
-		if c.closed.Load() {
-			return 0, net.ErrClosed
-		}
-		if c.deadlineExceeded(write) {
-			return 0, os.ErrDeadlineExceeded
-		}
-		n, err := send(c.fd, b[offset:])
-		if isclosed(err) {
-			return 0, net.ErrClosed
-		}
+
+		n, err := send(c.fd.fd, b[offset:])
 		offset += n
-		if err == syscall.EAGAIN {
-			err := waitSelectOrTimeout(0, c.fd, func() bool { return c.deadlineExceeded(write) })
-			if err != nil {
-				return 0, err
+		if err == nil {
+			if offset == len(b) {
+				return offset, nil
 			}
+
 			continue
 		}
-		if offset < len(b) && err == nil {
-			continue
+
+		if err != syscall.EAGAIN {
+			return offset, err
 		}
-		return offset, err
-	}
-}
 
-func isclosed(err error) bool {
-	return err == errInvalidHandle || err == errWSAESHUTDOWN
-}
-
-type fdSet struct {
-	fd_count uint32
-	fd_array [64]syscall.Handle
-}
-
-func ioselect(rhd, whd syscall.Handle, dur time.Duration) (err error) {
-	var rptr, wptr, tptr uintptr
-	if rhd > 0 {
-		fdset := fdSet{
-			fd_count: 1,
-			fd_array: [64]syscall.Handle{rhd},
+		err = c.fd.wait(modeWrite)
+		if err != nil {
+			return offset, err
 		}
-		rptr = uintptr(unsafe.Pointer(&fdset))
 	}
-	if whd > 0 {
-		fdset := fdSet{
-			fd_count: 1,
-			fd_array: [64]syscall.Handle{whd},
-		}
-		wptr = uintptr(unsafe.Pointer(&fdset))
-	}
-	if dur > 0 {
-		tv := syscall.NsecToTimeval(dur.Nanoseconds())
-		tptr = uintptr(unsafe.Pointer(&tv))
-	}
-
-	r1, _, e1 := syscall.SyscallN(procSelect.Addr(), 0, rptr, wptr, 0, tptr)
-	if r1 == errSOCKET_ERROR {
-		err = errnoErr(e1)
-	}
-	return
 }
 
 func (c *conn) SetDeadline(t time.Time) error {
-	c.SetReadDeadline(t)
-	c.SetWriteDeadline(t)
-	return nil
+	err := c.fd.setDeadline(modeRead, t)
+	if err != nil {
+		return err
+	}
+
+	return c.fd.setDeadline(modeWrite, t)
 }
 
 func (c *conn) SetReadDeadline(t time.Time) error {
-	c.readDeadline = t
-	return nil
+	return c.fd.setDeadline(modeRead, t)
 }
 
 func (c *conn) SetWriteDeadline(t time.Time) error {
-	c.writeDeadline = t
-	return nil
+	return c.fd.setDeadline(modeWrite, t)
 }
 
 func (c *conn) SyscallConn() (syscall.RawConn, error) {

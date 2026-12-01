@@ -1,135 +1,130 @@
 package vsock
 
 import (
-	"context"
-	"fmt"
 	"net"
 	"os"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
-type listener struct {
-	sync.Mutex
-	fd     syscall.Handle
-	addr   *Addr
-	closed atomic.Bool
-	conns  map[int]*conn
+var _ net.Listener = &listener{}
 
-	connCount int
+// A listener is the net.Listener implementation for connection-oriented
+// VM sockets.
+type listener struct {
+	fd   *netFD
+	addr *Addr
+
+	// Serialize accepts.
+	mu sync.Mutex
 }
 
+// listen is the entry point for Listen on Windows.
 func listen(contextID, port uint32, _ *Config) (*Listener, error) {
-	fd, err := socket(_AF_VSOCK, syscall.SOCK_STREAM, 0)
+	fd, err := socket(afVsock, windows.SOCK_STREAM, 0)
 	if err != nil {
-		return nil, err
+		return nil, os.NewSyscallError("socket", err)
 	}
 
-	addr := &sockaddrVM{
-		family: uint16(_AF_VSOCK),
+	if port == 0 {
+		port = vmaddrPortAny
+	}
+
+	sa := &sockaddrVM{
+		family: afVsock,
 		cid:    contextID,
 		port:   port,
 	}
 
-	err = bind(fd, addr)
+	err = bind(fd, sa)
 	if err != nil {
-		syscall.Closesocket(syscall.Handle(fd))
-		return nil, err
+		_ = windows.Closesocket(fd)
+		return nil, os.NewSyscallError("bind", err)
 	}
 
-	err = syscall.Listen(syscall.Handle(fd), 128)
+	err = windows.Listen(fd, windows.SOMAXCONN)
 	if err != nil {
-		syscall.Closesocket(syscall.Handle(fd))
-		return nil, err
+		_ = windows.Closesocket(fd)
+		return nil, os.NewSyscallError("listen", err)
 	}
 
-	l := &listener{
-		fd:    syscall.Handle(fd),
-		addr:  &Addr{ContextID: contextID, Port: port},
-		conns: map[int]*conn{},
-	}
-	return &Listener{l: l}, nil
-}
-
-func (l *listener) accept(ctx context.Context) (*conn, *sockaddrVM, error) {
-	afd, peer, err := accept(l.fd)
+	// Retrieve the address as the port may have been assigned.
+	addr, err := getsockname(fd)
 	if err != nil {
-		return nil, nil, err
+		_ = windows.Closesocket(fd)
+		return nil, os.NewSyscallError("getsockname", err)
 	}
 
-	err = setnonblock(afd, true)
-	if err != nil {
-		return nil, nil, fmt.Errorf("Failed to set non-blocking: %w", err)
-	}
-
-	l.Lock()
-	defer l.Unlock()
-
-	// use a growing ID for each additional connection.
-	l.connCount += 1
-	c := &conn{
-		id:       l.connCount,
-		fd:       afd,
-		ctx:      ctx,
-		listener: l,
-	}
-
-	l.conns[c.id] = c
-
-	return c, &peer, nil
-}
-
-func (l *listener) deleteConn(id int) {
-	l.Lock()
-	defer l.Unlock()
-
-	_, ok := l.conns[id]
-	if ok {
-		delete(l.conns, id)
-	}
-}
-
-func (l *listener) Accept() (net.Conn, error) {
-	if l.closed.Load() {
-		return nil, net.ErrClosed
-	}
-	c, peer, err := l.accept(context.Background())
+	nfd, err := newFD(fd)
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{
-		c:      c,
-		local:  l.addr,
-		remote: &Addr{ContextID: peer.cid, Port: peer.port},
+
+	return &Listener{
+		l: &listener{
+			fd:   nfd,
+			addr: addr,
+		},
 	}, nil
 }
 
-func (l *listener) Addr() net.Addr {
-	return l.addr
-}
-
-func (l *listener) Close() error {
-	l.Lock()
-	defer l.Unlock()
-	if l.closed.CompareAndSwap(false, true) {
-		syscall.Closesocket(l.fd)
-		for _, c := range l.conns {
-			delete(l.conns, c.id)
-		}
-		return nil
-	}
-	return nil
-}
-
+// fileListener is the entry point for FileListener on Windows.
 func fileListener(_ *os.File) (*Listener, error) { return nil, errUnimplemented }
 
-func (l *listener) SetDeadline(t time.Time) error {
-	l.Lock()
-	defer l.Unlock()
-	for _, c := range l.conns {
-		c.SetDeadline(t)
+// Accept accepts a single connection from the listener, and sets up
+// a net.Conn backed by conn.
+func (l *listener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	err := l.fd.lock()
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	defer l.fd.unlock()
+
+	for {
+		err := l.fd.check(modeRead)
+		if err != nil {
+			return nil, err
+		}
+
+		fd, peer, err := accept(l.fd.fd)
+		if err == nil {
+			// Accepted sockets share the events of the listener until
+			// they get their own.
+			nfd, err := newFD(fd)
+			if err != nil {
+				return nil, err
+			}
+
+			return &Conn{
+				c:      &conn{fd: nfd},
+				local:  l.addr,
+				remote: &Addr{ContextID: peer.cid, Port: peer.port},
+			}, nil
+		}
+
+		if err != syscall.EAGAIN {
+			return nil, os.NewSyscallError("accept", err)
+		}
+
+		err = l.fd.wait(modeRead)
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (l *listener) Addr() net.Addr { return l.addr }
+
+func (l *listener) Close() error {
+	return l.fd.close()
+}
+
+func (l *listener) SetDeadline(t time.Time) error {
+	return l.fd.setDeadline(modeRead, t)
 }
