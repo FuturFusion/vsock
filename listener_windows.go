@@ -92,8 +92,18 @@ func (l *listener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 
-		fd, peer, err := accept(l.fd.fd)
+		fd, err := accept(l.fd.fd)
 		if err == nil {
+			// viosock knows the peer only while the connection is open. A
+			// peer that closed before the accept leaves nothing to serve, so
+			// skip its connection, as the net package does for a connection
+			// reset before AcceptEx completes.
+			peer, err := getpeername(fd)
+			if err != nil {
+				_ = windows.Closesocket(fd)
+				continue
+			}
+
 			// Accepted sockets share the events of the listener until
 			// they get their own.
 			nfd, err := newFD(fd)
@@ -104,7 +114,7 @@ func (l *listener) Accept() (net.Conn, error) {
 			return &Conn{
 				c:      &conn{fd: nfd},
 				local:  l.addr,
-				remote: &Addr{ContextID: peer.cid, Port: peer.port},
+				remote: peer,
 			}, nil
 		}
 

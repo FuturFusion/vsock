@@ -66,6 +66,7 @@ var (
 	procSend                = modws2_32.NewProc("send")
 	procRecv                = modws2_32.NewProc("recv")
 	procGetsockname         = modws2_32.NewProc("getsockname")
+	procGetpeername         = modws2_32.NewProc("getpeername")
 	procWSAEventSelect      = modws2_32.NewProc("WSAEventSelect")
 	procWSAEnumNetworkEvent = modws2_32.NewProc("WSAEnumNetworkEvents")
 )
@@ -122,16 +123,15 @@ func connect(fd windows.Handle, sa *sockaddrVM) error {
 	return nil
 }
 
-func accept(fd windows.Handle) (windows.Handle, *sockaddrVM, error) {
-	sa := &sockaddrVM{}
-	salen := int32(unsafe.Sizeof(*sa))
-
-	r1, _, e1 := syscall.SyscallN(procAccept.Addr(), uintptr(fd), uintptr(unsafe.Pointer(sa)), uintptr(unsafe.Pointer(&salen)))
+// accept asks for no peer address: viosock fails such an accept with WSAEINVAL
+// when the peer has already closed the connection.
+func accept(fd windows.Handle) (windows.Handle, error) {
+	r1, _, e1 := syscall.SyscallN(procAccept.Addr(), uintptr(fd), 0, 0)
 	if windows.Handle(r1) == windows.InvalidHandle {
-		return windows.InvalidHandle, nil, errnoErr(e1)
+		return windows.InvalidHandle, errnoErr(e1)
 	}
 
-	return windows.Handle(r1), sa, nil
+	return windows.Handle(r1), nil
 }
 
 func getsockname(fd windows.Handle) (*Addr, error) {
@@ -139,6 +139,18 @@ func getsockname(fd windows.Handle) (*Addr, error) {
 	salen := int32(unsafe.Sizeof(*sa))
 
 	r1, _, e1 := syscall.SyscallN(procGetsockname.Addr(), uintptr(fd), uintptr(unsafe.Pointer(sa)), uintptr(unsafe.Pointer(&salen)))
+	if failed(r1) {
+		return nil, errnoErr(e1)
+	}
+
+	return &Addr{ContextID: sa.cid, Port: sa.port}, nil
+}
+
+func getpeername(fd windows.Handle) (*Addr, error) {
+	sa := &sockaddrVM{}
+	salen := int32(unsafe.Sizeof(*sa))
+
+	r1, _, e1 := syscall.SyscallN(procGetpeername.Addr(), uintptr(fd), uintptr(unsafe.Pointer(sa)), uintptr(unsafe.Pointer(&salen)))
 	if failed(r1) {
 		return nil, errnoErr(e1)
 	}
