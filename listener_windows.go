@@ -108,6 +108,13 @@ func (l *listener) Accept() (net.Conn, error) {
 			}, nil
 		}
 
+		// The peer went away while its connection was waiting to be accepted.
+		// The listener itself is fine, so skip to the next connection, as the
+		// net package does.
+		if err == windows.WSAECONNRESET || err == windows.WSAECONNABORTED {
+			continue
+		}
+
 		if err != syscall.EAGAIN {
 			return nil, os.NewSyscallError("accept", err)
 		}
